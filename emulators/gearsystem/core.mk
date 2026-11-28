@@ -5,10 +5,24 @@
 gearsystem_DIR = third_party/gearsystem
 gearsystem_URL = https://github.com/drhelius/Gearsystem.git
 gearsystem_COMMIT = 190873a34c3f4d239cadf11c3ce87688bec24b40
-gearsystem_READY = $(gearsystem_DIR)/platforms/libretro/Makefile.common
+gearsystem_UPSTREAM_READY = $(gearsystem_DIR)/platforms/libretro/Makefile.common
+gearsystem_PATCH = $(abspath emulators/gearsystem/patches/fix-sports-pad-state.patch)
+gearsystem_READY = $(gearsystem_DIR)/.compas-sports-pad-state
 
-$(gearsystem_READY):
+$(gearsystem_UPSTREAM_READY):
 	$(call git_fetch,$(gearsystem_DIR),$(gearsystem_URL),$(gearsystem_COMMIT))
+
+# Keep the sports pad's absolute clock out of save states so a loaded state
+# serializes to the same bytes.
+$(gearsystem_READY): $(gearsystem_UPSTREAM_READY) $(gearsystem_PATCH)
+	@if git -C $(gearsystem_DIR) apply --check $(gearsystem_PATCH); then \
+		git -C $(gearsystem_DIR) apply $(gearsystem_PATCH); \
+	elif git -C $(gearsystem_DIR) apply --reverse --check $(gearsystem_PATCH); then \
+		:; \
+	else \
+		echo "Gearsystem sports pad patch does not match the source" >&2; exit 1; \
+	fi
+	touch $@
 
 # The exact source lists from upstream's libretro Makefile.common.
 CORE_DIR := $(gearsystem_DIR)/platforms/libretro
@@ -16,8 +30,11 @@ SOURCE_DIR := $(gearsystem_DIR)/src
 DEPS_DIR := $(gearsystem_DIR)/platforms/shared/dependencies
 SOURCES_C :=
 SOURCES_CXX :=
-include $(gearsystem_READY)
+include $(gearsystem_UPSTREAM_READY)
 gearsystem_SRCS := $(SOURCES_C) $(SOURCES_CXX)
+
+# Rebuild cores after applying or changing the tracked patch.
+$(gearsystem_SRCS:third_party/gearsystem/%=$(HOST_DIR)/gearsystem/core/%.o) $(gearsystem_SRCS:third_party/gearsystem/%=$(TARGET_DIR)/gearsystem/core/%.o): $(gearsystem_READY)
 
 gearsystem_INC = -I$(gearsystem_DIR)/platforms/libretro
 # Upstream's release flags and defines (-O3 -DNDEBUG -fno-rtti -fno-exceptions,

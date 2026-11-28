@@ -1,0 +1,17 @@
+diff --git a/libretro/libretro_sound.c b/libretro/libretro_sound.c
+index 6e0e9e6..4c07591 100644
+--- a/libretro/libretro_sound.c
++++ b/libretro/libretro_sound.c
+@@ -1275,7 +1275,12 @@ int I_MusicUnserialize(const void *src, size_t size)
+       {
+          if (current_player->unserialize(p + MUSIC_GENERIC_HDR_SIZE,
+                                           size - MUSIC_GENERIC_HDR_SIZE) == 1)
++         {
++            /* The synth is back at the saved position, so the counter
++             * must be too, or the next save records a later position. */
++            music_samples_played = target;
+             return 1;
++         }
+       }
+ 
+       /* Render-replay fallback using the GMUS sample count.  This

@@ -1,7 +1,7 @@
 {
   "id": "gearsystem",
   "name": "Gearsystem",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "protocol": 1,
   "exec": "gearsystem",
   "systems": [

@@ -8,7 +8,7 @@ prboom_DIR = third_party/prboom
 prboom_URL = https://github.com/libretro/libretro-prboom.git
 prboom_COMMIT = c6e0fcb8325fc7969c91387f56c63433de0f1a53
 prboom_UPSTREAM_READY = $(prboom_DIR)/Makefile.common
-prboom_PATCH = $(abspath emulators/prboom/patches/fix-composite-cache-owner.patch)
+prboom_PATCHES = $(abspath $(wildcard emulators/prboom/patches/*.patch))
 prboom_READY = $(prboom_DIR)/.compas-composite-cache-owner
 prboom_EXTRA = $(prboom_DIR)/prboom.wad
 
@@ -16,14 +16,18 @@ $(prboom_UPSTREAM_READY):
 	$(call git_fetch,$(prboom_DIR),$(prboom_URL),$(prboom_COMMIT))
 
 # Keep cache owner pointers valid when the low-memory zone purges composites.
-$(prboom_READY): $(prboom_UPSTREAM_READY) $(prboom_PATCH)
-	@if git -C $(prboom_DIR) apply --check $(prboom_PATCH); then \
-		git -C $(prboom_DIR) apply $(prboom_PATCH); \
-	elif git -C $(prboom_DIR) apply --reverse --check $(prboom_PATCH); then \
-		:; \
-	else \
-		echo "PrBoom composite cache owner patch does not match the source" >&2; exit 1; \
-	fi
+# The music position patch keeps the playback counter in step after a state
+# load, so a loaded state serializes to the same bytes.
+$(prboom_READY): $(prboom_UPSTREAM_READY) $(prboom_PATCHES)
+	@for p in $(prboom_PATCHES); do \
+		if git -C $(prboom_DIR) apply --check $$p; then \
+			git -C $(prboom_DIR) apply $$p; \
+		elif git -C $(prboom_DIR) apply --reverse --check $$p; then \
+			:; \
+		else \
+			echo "PrBoom patch $$p does not match the source" >&2; exit 1; \
+		fi; \
+	done
 	touch $@
 
 # The exact source list from upstream's Makefile.common, for its "unix"

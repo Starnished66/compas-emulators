@@ -1,0 +1,26 @@
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+index 48f24f5..72f2043 100644
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -3146,7 +3146,13 @@ bool retro_unserialize(const void *data_, size_t size)
+   const struct extra_serialize *extra = data_;
+   int gameless = 0;
+   if (extra->extra_size == sizeof(*extra))
++  {
+     gameless = (extra->gamestate != GS_LEVEL);
++    /* The load derives basetic from gametic, so gametic must already be the
++     * saved one or (gametic - basetic) drifts and the RNG and tracer timing
++     * diverge from the saved game. */
++    gametic = maketic = extra->gametic;
++  }
+   if (!gameless)
+   {
+      int ret = G_DoLoadGameFromBuffer((char *) data_ + extra->extra_size,
+@@ -3167,7 +3173,6 @@ bool retro_unserialize(const void *data_, size_t size)
+   if (extra->extra_size == sizeof(*extra))
+   {
+      unsigned i;
+-     gametic = maketic = extra->gametic;
+      gameaction = extra->gameaction;
+      turnheld = extra->turnheld;
+      autorun = extra->autorun;

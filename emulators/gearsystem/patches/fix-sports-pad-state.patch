@@ -1,0 +1,20 @@
+diff --git a/src/Input.cpp b/src/Input.cpp
+index 94a6bda..bd415cf 100644
+--- a/src/Input.cpp
++++ b/src/Input.cpp
+@@ -439,7 +439,14 @@ void Input::SaveState(std::ostream& stream)
+     stream.write(reinterpret_cast<const char*> (&m_Phaser), sizeof(m_Phaser));
+     stream.write(reinterpret_cast<const char*> (&m_bPaddle), sizeof(m_bPaddle));
+     stream.write(reinterpret_cast<const char*> (&m_Paddle), sizeof(m_Paddle));
+-    stream.write(reinterpret_cast<const char*> (&m_SportsPad), sizeof(m_SportsPad));
++    // last_clock is an absolute timestamp that LoadState rebases to the
++    // current clock, so it is not saved: a state that is loaded and saved
++    // again stays byte-identical.
++    stSportsPad sports_pad[2];
++    memcpy(sports_pad, m_SportsPad, sizeof(sports_pad));
++    sports_pad[0].last_clock = 0;
++    sports_pad[1].last_clock = 0;
++    stream.write(reinterpret_cast<const char*> (&sports_pad), sizeof(sports_pad));
+     stream.write(reinterpret_cast<const char*> (&m_bResetPressed), sizeof(m_bResetPressed));
+ }
+ 
