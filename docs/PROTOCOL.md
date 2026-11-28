@@ -71,7 +71,7 @@ The player:
 3. `posix_spawn`s `<root>/<id>/<exec>` with argv `{ "<root>/<id>/<exec>", "<absolute rom path>", NULL }`,
    working directory `<root>/<id>`, stdin `/dev/null`, stdout and stderr written to
    `/tmp/compas_emulator.log` (truncated at each launch), every other inherited fd closed, and environment
-   `COMPAS_BOARD=<r1|r3proii|r3ii_2025>` and `COMPAS_EMULATOR_PROTOCOL=1` added to the player's environment.
+   `COMPAS_BOARD=<r1|r3proii|r3ii_2025>` and `COMPAS_EMULATOR_PROTOCOL=1` added to the player's environment, plus the audio route below when the output is not the wired one.
 4. Blocks its UI thread in `waitpid` (intended: nothing draws, screen timeout and idle suspend cannot fire),
    then calls `gui_resume_after_external_session()` (resets inactivity, discards the blocked time from the LVGL
    clock, flushes queued button events, full repaint).
@@ -81,8 +81,25 @@ The player:
 The emulator, while it runs:
 - Owns `/dev/fb0` (RGB565, double buffered by panning) and restores the original pan offset before exiting.
 - `EVIOCGRAB`s every `/dev/input/event*` so the player sees no input.
-- Opens ALSA card 0 device 0 and retries for up to 2 s, because the player closes its device asynchronously
-  after a pause; runs silent if it still cannot.
+- Plays audio on the route the player chose. With none of the `COMPAS_AUDIO_*` variables set (wired output) it
+  opens ALSA card 0 device 0 and retries for up to 2 s, because the player closes its device asynchronously
+  after a pause; it runs silent if it still cannot. Otherwise the player sets:
+  - `COMPAS_AUDIO_OUTPUT=bluetooth`, `COMPAS_AUDIO_DEVICE=<alsa pcm>` (for example `bluealsa` or
+    `bluealsa:CODEC=LDAC`) and `COMPAS_AUDIO_RATE=<Hz>`. The emulator must open that PCM at exactly that rate
+    (resampling the core to it, also after a core rate change), because another rate recreates the A2DP
+    transport and drops the headphones.
+  - `COMPAS_AUDIO_OUTPUT=usb`, `COMPAS_AUDIO_DEVICE=plughw:N,0` and `COMPAS_AUDIO_GAIN=<0..1>`, a linear gain
+    written as `0.123456`. The emulator must apply that gain to the samples itself; a USB DAC otherwise plays at
+    full scale.
+
+  A routed output is played through `aplay` (raw S16_LE stereo on its stdin, device passed as an argument, never
+  through a shell), retried for up to 2 s while the player still holds the PCM. Missing or malformed variables
+  (no device, a rate outside 8000..192000, a USB gain that is not a number from 0 to 1) and a routed output that
+  cannot be opened both fall back to the wired output, with the reason on stderr. The same happens mid-game when
+  `aplay` dies and cannot be restarted (headphones switched off, DAC unplugged): the emulator opens the wired output,
+  drops the frame in flight, and the USB gain no longer applies (the wired volume is the codec's).
+- Applies its own in-game volume (steps, kept in the file `volume` in its working directory) on every route, on top of
+  the USB gain.
 - Quits from its pause menu (EXIT) or on a 1 s hold of KEY_POWER; before exiting waits (max 2 s) until no
   key and no touch is down, so release events do not reach the player.
 - Exits by itself (status 3) if its main loop stalls for 5 s.

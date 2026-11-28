@@ -27,9 +27,15 @@ counting the previous session twice.
 
 ## Controls
 
-On screen: a D-pad on the left, the face buttons on the right, and SELECT and START at the bottom. Which buttons exist
-is per emulator (the `frontend.buttons` list in its `emulator.json`): A and B (the NES layout), A and B plus L and R as
-wide bars along the top edge (GBA), and A/B/X/Y as a diamond are supported. Touches on several controls at once work.
+On screen, one layout serves every emulator (it follows the Game Boy layout, scaled to the panel). The game picture is
+at the top; below it, on the left, an 8-way D-pad: a 3x3 grid where the corners press two directions, the middle
+presses nothing, and a thumb can slide between cells without lifting. On the right, A and B as round buttons on a
+diagonal (B lower and to the left). Emulators with X or Y get a diamond (Y left, X top, A right, B bottom) in the same
+place, with smaller buttons. L and R are wide bars above the D-pad and buttons. SELECT and START are pills under
+everything. When the panel is too short for that row (a tall picture on the R3 Pro II or the R3 II 2025, which has the
+smallest screen), they become invisible zones in the bottom left and right corners of the picture instead. A tap in
+the middle of the picture opens the pause menu. Which buttons exist is per emulator (the `frontend.buttons` list in its
+`emulator.json`). Touches on several controls at once work, each one on its own.
 
 Physical keys (the same on all boards):
 
@@ -62,12 +68,34 @@ device's memory.
 
 Tap the middle of the game picture (a quick tap, under about 300 ms and 24 px of movement, in the middle third of the
 game area both ways) or press the power key briefly. The game stops, the sound is silenced, and a dimmed picture shows
-the rows RESUME, SAVE STATE, LOAD STATE, RESET and EXIT. Tap a row to use it; the power key closes the menu.
+the rows RESUME, SAVE STATE, LOAD STATE, SETTINGS, RESET and EXIT. Tap a row to use it; the power key closes the menu.
 
 - SAVE STATE writes one slot, `<game name>.state`, next to the ROM, and stays in the menu showing SAVED or FAILED.
 - LOAD STATE restores it and resumes; it is greyed out when there is no state file. A state of another size shows FAILED.
 - Both are greyed out for a core that cannot save states.
+- SETTINGS opens the settings page (below).
 - RESET restarts the game and resumes. EXIT leaves the emulator (battery saves are written as usual).
+
+### Settings
+
+The settings page lists Volume, Grid and the core's own options, one row each: the name on top, the value under it
+between `<` and `>`. Tap the left quarter of a row for the previous value and the rest for the next one (they wrap
+around). On the volume bar a tap in the middle sets that step, `<` and `>` move one step (0 is mute, 20 is full).
+BACK, UP and DOWN sit along the bottom, and a swipe also moves the list when it does not fit one screen. Leaving the
+page (BACK or the power key) saves the choices and the core reads its options again at once.
+
+- **Grid** is `off`, `lcd` (a thin darker gap, 75% brightness, between the scaled pixels) or `dots` (deeper gaps at
+  50%, and with 4x pixels also rounded corners). It exists only where the picture is scaled by an exact 3x or 4x in
+  RGB565, such as Game Boy and Game Gear on a 480 pixel wide screen; elsewhere the row is greyed out and the picture
+  is drawn as usual. `off` costs nothing.
+- **Core options** are what the core lists through `RETRO_ENVIRONMENT_SET_VARIABLES` (`Description; v1|v2|...`, the
+  first value is the core's default). Each emulator's `settings` list (see below) picks which of them the page
+  shows, in that order; options the emulator's `options` pin are never shown. Every shipped emulator has a short list
+  (3 to 6 options: palette, aspect or overscan, sprite limit and the like).
+
+The choices are kept per emulator in the file `settings` in the emulator folder: plain `grid=lcd` and
+`option.<core key>=<value>` lines, written atomically and read before the core starts. Unknown keys are ignored, options not in
+the emulator's `settings` list are not applied, and a value the core no longer offers is dropped. The volume has its own file, `volume`.
 
 Battery RAM is saved beside the ROM as `<game name>.srm`. Cores with a battery-backed real-time clock, including Gearboy MBC3 games, also save `<game name>.rtc`. Keep both files when backing up a game. The clock can then retain its state and account for elapsed time between sessions; existing `.srm` saves remain unchanged. RTC sidecars are core-specific, so files from another emulator are not assumed compatible.
 
@@ -81,7 +109,19 @@ The player ignores unknown manifest keys, so each emulator keeps its frontend se
 
 `buttons` lists the on-screen buttons (any of a, b, x, y, l, r, select, start; the D-pad is always drawn; the default
 is the NES set `b, a, select, start`). `options` are the answers the frontend gives when the core asks for its options
-(`RETRO_ENVIRONMENT_GET_VARIABLE`); an option not listed gets the core's own default. The frontend reads the file from
+(`RETRO_ENVIRONMENT_GET_VARIABLE`) and the player cannot change them. `option_defaults` has the same form but only
+sets where an option starts: the player can change it in the settings. The answer to a core's request is the
+pinned `options`, then the player's value (only for options on the settings page), then `option_defaults`, then the
+first value the core lists for that option (its declared default, which the page shows too). Only a key the core
+never lists gets no answer.
+For example Gearboy declares `"option_defaults": { "gearboy_sgb_border": "Disabled" }` so Super Game Boy games keep
+the plain 160x144 picture.
+
+`settings` is the ordered list of core option keys the pause menu's settings page shows after Volume and Grid:
+`"settings": ["gearboy_palette", "gearboy_sgb_border"]`. Only those options can be changed, and only their saved values
+are applied; a key the core does not declare is skipped (with a log line), and so is a pinned `options` key. Without
+`settings` the page lists every option the core declares that is not pinned. Keep it to what a player on a small
+handheld would change: picture, a few gameplay switches, nothing that risks timing. The frontend reads the file from
 its working directory, which the player sets to the emulator's folder.
 
 `frameskip` (`off` by default, `auto` or `half`) drops the video of some frames while the audio of every frame is kept:
@@ -131,6 +171,30 @@ and the wake-up threshold set to the negotiated period size, then verifies that 
 or repeatedly changing geometry fails the open instead of running with mismatched thresholds.
 Audio underrun counters remain cumulative across device reopens. No frames or audio are skipped by this policy.
 
+Audio output follows the player's route (`docs/PROTOCOL.md`). Wired output is the tinyalsa path described above. With
+a Bluetooth or USB route (`COMPAS_AUDIO_*` environment) the frontend pipes raw S16_LE to an `aplay` subprocess
+(`frontend/audio_pipe.c`, route parsing and the USB gain in `frontend/audio_route.c`). Bluetooth is resampled to,
+and opened at, the negotiated rate only; USB gets the player's volume applied in the frontend. The pipe paces the
+game like a blocking device write does, but the device fill and underruns cannot be read through it, so
+`audio_stretch` is off and underruns are reported as not measured. If the routed output cannot be opened the
+frontend falls back to the wired one and logs why. The same happens during play: when `aplay` dies and cannot be
+restarted (headphones off, DAC unplugged) the frame in flight is dropped, the route becomes wired, the resampler is
+set up for the wired rate and the tinyalsa device is opened with all the wired policies above. The USB gain no
+longer applies after that, since the wired volume is the codec's.
+
+`bt_buffer_ms` (default 100, integer 0..2000, `--bt-buffer-ms N` overrides it, 0 is the default) is the total
+buffer of a Bluetooth route: four equal periods of whole frames at the negotiated rate (1200 frames at 48 kHz), each
+at least 64 and at most 4096 frames. The pipe to `aplay` stays one page. USB keeps using `audio_buffer_ms`. The
+session log states the period and buffer. Lower values cut delay but leave the link less room for jitter.
+
+In-game volume (`frontend/audio_volume.c`) is a software gain on every route: steps 0 to 20, step 0 is mute, step 20
+(the default) is unity and passes the samples through untouched, and each step down is 2.5 dB quieter. On USB it
+multiplies the player's gain. The step is kept per emulator in the file `volume` in the emulator folder, written
+atomically about a second after the last change and when audio closes. `--volume N` sets it for one run without
+saving. The pause menu uses `audio_volume_step_get`, `audio_volume_step_set` and `audio_volume_step_count`.
+`volume_keys` in the `frontend` object is `"buttons"` (the default: Vol+ and Vol- are A and B) or `"volume"`
+(they change the in-game volume and never reach the core).
+
 The shared nearest-neighbor scaler (`frontend/video_scale.c`) has exact 2x, 3x and 4x RGB565 paths with
 paired aligned stores and repeated-row copies, a 320-to-480 specialization, and mapped fallbacks for other
 sizes and RGB1555/XRGB8888 input. Aspect ratio, margins and pixel output are unchanged. The queue and
@@ -154,7 +218,7 @@ hiccup-free audio for every game or device. Continued listening and representati
 ## Layout
 
 ```
-frontend/            shared libretro frontend (video, touch, audio, pause menu), one copy used by every emulator
+frontend/            shared libretro frontend (video, touch, audio, pause menu, settings), one copy used by every emulator
 emulators/<id>/      emulator.json, core.mk (how to fetch and build the core), license text
 tools/build_index.py builds dist/ (assets named <id>--<file>) and dist/index.json, checks manifests
 tools/smoke.sh       runs each executable under qemu-mipsel on a test ROM

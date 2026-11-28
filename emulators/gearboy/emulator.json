@@ -1,7 +1,7 @@
 {
   "id": "gearboy",
   "name": "Gearboy",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "protocol": 1,
   "exec": "gearboy",
   "systems": [
@@ -12,6 +12,8 @@
   "license": "GPL-3.0",
   "description": "Plays Nintendo Game Boy and Game Boy Color games. Based on Gearboy.",
   "frontend": {
-    "buttons": ["b", "a", "select", "start"]
+    "settings": ["gearboy_palette", "gearboy_color_correction", "gearboy_sgb_border", "gearboy_no_sprite_limit"],
+    "buttons": ["b", "a", "select", "start"],
+    "option_defaults": { "gearboy_sgb_border": "Disabled" }
   }
 }

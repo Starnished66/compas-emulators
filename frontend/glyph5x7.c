@@ -1,6 +1,6 @@
 #include "glyph5x7.h"
 
-/* 5x7 dot-matrix font, uppercase + digits + space + ':', '-', and '_' only.
+/* 5x7 dot-matrix font, uppercase + digits + space and a few marks (: - _ . , / < > + ( )).
  * Deliberately not a full ASCII table -- the installer status strings and
  * the frontend's on-screen labels are hand-written and need only this
  * character set. Each glyph is 7 bytes, one per
@@ -92,6 +92,23 @@ const uint8_t * glyph5x7_rows(char c) {
         case '-': { static const uint8_t g[7] = { 0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00 }; return g; }
         /* .....   .....   .....   .....   .....   .....   ##### */
         case '_': { static const uint8_t g[7] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F }; return g; }
+
+        /* .....   .....   .....   .....   .....   ..#..   ..#.. */
+        case '.': { static const uint8_t g[7] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C }; return g; }
+        /* .....   .....   .....   .....   .##..   ..#..   .#... */
+        case ',': { static const uint8_t g[7] = { 0x00, 0x00, 0x00, 0x00, 0x0C, 0x04, 0x08 }; return g; }
+        /* ....#   ....#   ...#.   ..#..   .#...   #....   #.... */
+        case '/': { static const uint8_t g[7] = { 0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10 }; return g; }
+        /* ...#.   ..#..   .#...   #....   .#...   ..#..   ...#. */
+        case '<': { static const uint8_t g[7] = { 0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02 }; return g; }
+        /* .#...   ..#..   ...#.   ....#   ...#.   ..#..   .#... */
+        case '>': { static const uint8_t g[7] = { 0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08 }; return g; }
+        /* .....   ..#..   ..#..   #####   ..#..   ..#..   ..... */
+        case '+': { static const uint8_t g[7] = { 0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00 }; return g; }
+        /* ...#.   ..#..   .#...   .#...   .#...   ..#..   ...#. */
+        case '(': { static const uint8_t g[7] = { 0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02 }; return g; }
+        /* .#...   ..#..   ...#.   ...#.   ...#.   ..#..   .#... */
+        case ')': { static const uint8_t g[7] = { 0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08 }; return g; }
 
         case ' ': return blank;
         default: return blank; /* unsupported char -- a visible gap, not a silent shift (see fb_draw.h) */

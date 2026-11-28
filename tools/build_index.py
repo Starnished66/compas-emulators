@@ -125,6 +125,18 @@ def check_manifest(m, folder):
     return m
 
 
+def check_option_table(fe, name, what, where):
+    """A frontend object of core option answers: at most 32 plain key/value pairs."""
+    table = fe.get(name)
+    if table is None:
+        return
+    if not isinstance(table, dict) or len(table) > 32:
+        raise BuildError(f"{where}: frontend.{name} must be an object of at most 32 entries")
+    for k, v in table.items():
+        if len(k.encode()) > 63 or isinstance(v, (dict, list)) or len(str(v).encode()) > 63:
+            raise BuildError(f"{where}: frontend {what} {k!r} is too long or not a plain value")
+
+
 def check_frontend(fe, where):
     """The optional "frontend" object read by the emulator's own frontend (frontend/config.h)."""
     if fe is None:
@@ -135,24 +147,18 @@ def check_frontend(fe, where):
     if buttons is not None and (not isinstance(buttons, list) or not buttons or
                                 any(b not in BUTTON_NAMES for b in buttons)):
         raise BuildError(f"{where}: frontend.buttons must list names from {sorted(BUTTON_NAMES)}")
-    options = fe.get("options")
-    if options is not None:
-        if not isinstance(options, dict) or len(options) > 32:
-            raise BuildError(f"{where}: frontend.options must be an object of at most 32 entries")
-        for k, v in options.items():
-            if len(k.encode()) > 63 or isinstance(v, (dict, list)) or len(str(v).encode()) > 63:
-                raise BuildError(f"{where}: frontend option {k!r} is too long or not a plain value")
+    check_option_table(fe, "options", "option", where)
+    check_option_table(fe, "option_defaults", "option default", where)
+    listed = fe.get("settings")
+    if listed is not None:
+        if (not isinstance(listed, list) or not listed or len(listed) > 32 or len(set(map(str, listed))) != len(listed) or
+                any(not isinstance(k, str) or not k or len(k.encode()) > 63 for k in listed)):
+            raise BuildError(f"{where}: frontend.settings must be a list of 1 to 32 unique, non-empty option keys")
     if fe.get("frameskip", "off") not in ("off", "auto", "half"):
         raise BuildError(f"{where}: frontend.frameskip must be off, auto or half")
     if not isinstance(fe.get("audio_stretch", False), bool):
         raise BuildError(f"{where}: frontend.audio_stretch must be true or false")
-    skip_options = fe.get("skip_options")
-    if skip_options is not None:
-        if not isinstance(skip_options, dict) or len(skip_options) > 32:
-            raise BuildError(f"{where}: frontend.skip_options must be an object of at most 32 entries")
-        for k, v in skip_options.items():
-            if len(k.encode()) > 63 or isinstance(v, (dict, list)) or len(str(v).encode()) > 63:
-                raise BuildError(f"{where}: frontend skip option {k!r} is too long or not a plain value")
+    check_option_table(fe, "skip_options", "skip option", where)
 
 
 def check_entry(e, label):

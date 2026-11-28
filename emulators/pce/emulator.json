@@ -1,7 +1,7 @@
 {
   "id": "pce",
   "name": "Beetle PCE Fast",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "protocol": 1,
   "exec": "pce",
   "systems": [
@@ -11,6 +11,7 @@
   "license": "GPL-3.0 and GPL-2.0-or-later",
   "description": "Plays NEC PC Engine and TurboGrafx-16 HuCard games. CD games are not supported. Based on Beetle PCE Fast (Mednafen).",
   "frontend": {
+    "settings": ["pce_fast_palette", "pce_fast_nospritelimit", "pce_fast_default_joypad_type_p1", "pce_fast_disable_softreset"],
     "buttons": ["b", "a", "select", "start"]
   }
 }

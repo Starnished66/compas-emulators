@@ -38,7 +38,7 @@ TARGET_CPU_FLAGS = -march=mips32r2 -mabi=32 -mfp32 -mno-odd-spreg -ffp-contract=
 TARGET_SECTION_FLAGS = -ffunction-sections -fdata-sections
 TARGET_LDFLAGS = -static -no-pie -Wl,--gc-sections -lpthread -lm
 
-FRONTEND_SRCS = frontend/frontend.c frontend/video_scale.c frontend/residency.c frontend/audio_policy.c frontend/config.c frontend/stretch.c frontend/present.c frontend/xrun.c frontend/glyph5x7.c
+FRONTEND_SRCS = frontend/frontend.c frontend/video_scale.c frontend/residency.c frontend/audio_policy.c frontend/config.c frontend/stretch.c frontend/present.c frontend/xrun.c frontend/audio_route.c frontend/audio_pipe.c frontend/audio_volume.c frontend/glyph5x7.c frontend/controls.c frontend/fileio.c frontend/settings.c frontend/settings_ui.c
 FRONTEND_HOT_FLAGS = $(if $(filter frontend/frontend.c frontend/video_scale.c,$<),-O3,)
 # Optional per-core final compiler flags for isolated device ablations, e.g.
 # make BUILD=build/pce-o2 CORE_OPT_pce="-O2 -fno-unroll-loops" stage-pce

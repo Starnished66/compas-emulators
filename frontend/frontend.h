@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "settings.h"
+
 /* Entry point of an emulator program: argv[1] is the ROM path and an
  * optional "--bench N" runs N frames headless instead of taking over the
  * screen. "--opt key=value" (repeatable) answers a core option and
@@ -40,13 +42,15 @@ typedef struct {
  * ROM. The libretro core is process-global: call this at most once. */
 bool frontend_bench(const char * rom, long frames, frontend_bench_t * out);
 
-/* Checks the touch layout for a screen size, game area height and button
- * set (bit n of buttons = RETRO_DEVICE_ID_JOYPAD_<n>): every control inside
- * the control area, no overlaps, each control pressed by its own middle. */
-bool frontend_layout_check(int width, int height, int game_height, uint32_t buttons, char * error, size_t error_size);
+typedef enum {
+    FRONTEND_PREVIEW_CONTROLS,
+    FRONTEND_PREVIEW_MENU,       /* the pause menu over the controls */
+    FRONTEND_PREVIEW_SETTINGS    /* the settings page, listing the options of sample */
+} frontend_preview_view_t;
 
-/* Renders the controls (and the pause menu over them) for a screen size into a PPM file. */
-bool frontend_preview(int width, int height, int game_height, uint32_t buttons, bool with_menu, const char * ppm_path);
+/* Renders one of the views for a screen size into a PPM file. */
+bool frontend_preview(int width, int height, int game_height, uint32_t buttons, frontend_preview_view_t view,
+                      settings_t * sample, const char * ppm_path);
 
 #ifdef HOST_BUILD
 /* Checks raw-frame lifetime, async scaling and dynamic geometry in RAM. */

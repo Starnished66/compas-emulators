@@ -22,7 +22,16 @@ the core.
    `<id>_EXTRA` as `source=path-in-the-package`; bundled games go under `games/<games_dir>/`, fetched with a checksum
    (see `emulators/prboom/core.mk`). A package holds at most 16 files of at most 64 MiB each.
 6. Add the `frontend` object to `emulator.json` if the system needs other buttons than the NES set (README.md), and
-   core option defaults the core would not choose itself (`options`).
+   core option answers: `options` pins an answer the player must not change (a package decision, such as a
+   dynarec switch), `option_defaults` only sets where an option starts and stays editable in the pause menu's
+   settings page. Answer order: pinned `options`, the player's value, `option_defaults`, then the first value the core
+   lists for the option (what the page shows), so a core's internal default never differs from the page. `settings` is the ordered list of option keys that page shows (about 4 to 8: palette, aspect or
+   overscan, sprite limit; leave out debug, accessory, link and timing options); without it the page lists every option the
+   core declares through `SET_VARIABLES` that is not pinned. Options outside the list cannot be changed and their saved
+   values are not applied. The touch layout is the same for every emulator
+   (`frontend/controls.c`, README.md "Controls"): pick buttons from a, b, x, y, l, r, select, start and nothing else
+   needs doing. It is sized from the picture the core outputs, so a tall picture gets smaller controls, and the
+   `game_height_percent` cap (default 68) keeps the controls from being squeezed further.
 7. Add a test ROM to `tools/smoke.sh` (a freely licensed one downloaded in `tools/fetch_test_roms.sh`, or a tiny
    original one from `tools/make_test_roms.py`), then run `make`, `make smoke` and `make check`, and try the
    executable on a device. `make check` validates the manifests; the
@@ -51,7 +60,8 @@ Things learned the hard way:
 A core written in C only still links through the C++ driver; add its sources as `.cpp` or extend the object rules
 in the `Makefile` with a C pattern. The frontend supports the libretro API features the cores here use (video refresh in 0RGB1555, RGB565 or
 XRGB8888 with any geometry and runtime geometry changes, batched or single-sample audio, joypad input on port 0,
-battery RAM saves, save states, core options answered from `emulator.json`); a core that needs more (disk control,
+battery RAM saves, save states, core options answered from `emulator.json` and the player's settings; cores must list them through
+`SET_VARIABLES`, which is what they do while `GET_CORE_OPTIONS_VERSION` is unanswered); a core that needs more (disk control,
 hardware rendering, other input devices) needs frontend work first.
 
 Changing anything under `frontend/` affects every emulator. Release by pushing a tag `v*`; the player's catalog

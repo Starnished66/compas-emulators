@@ -1,7 +1,7 @@
 {
   "id": "gearsystem",
   "name": "Gearsystem",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "protocol": 1,
   "exec": "gearsystem",
   "systems": [
@@ -13,6 +13,7 @@
   "license": "GPL-3.0",
   "description": "Plays Sega Master System, Sega Game Gear and Sega SG-1000 games. Based on Gearsystem.",
   "frontend": {
+    "settings": ["gearsystem_aspect_ratio", "gearsystem_overscan", "gearsystem_hide_left_bar", "gearsystem_no_sprite_limit", "gearsystem_lightgun_input", "gearsystem_lightgun_crosshair"],
     "buttons": ["b", "a", "start"]
   }
 }

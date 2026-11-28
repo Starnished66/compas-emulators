@@ -3,6 +3,8 @@
  * and keeps only what the frontend uses. */
 #include "config.h"
 
+#include "audio_policy.h"
+
 #include "libretro.h"
 
 #include <stdio.h>
@@ -179,6 +181,27 @@ static bool parse_options(reader_t * r, frontend_option_t * table, int * count) 
     }
 }
 
+static bool parse_settings(reader_t * r, frontend_config_t * cfg) {
+    if (!expect(r, '[')) return false;
+    for (;;) {
+        char key[FRONTEND_OPTION_TEXT];
+        if (!read_string(r, key, sizeof(key))) return false;
+        if (!*key) return fail(r, "settings has an empty key");
+        for (int i = 0; i < cfg->settings_count; i++)
+            if (strcmp(cfg->settings[i], key) == 0) return fail(r, "settings lists a key twice");
+        if (cfg->settings_count >= FRONTEND_MAX_OPTIONS) return fail(r, "too many settings");
+        snprintf(cfg->settings[cfg->settings_count++], FRONTEND_OPTION_TEXT, "%s", key);
+        skip_ws(r);
+        if (r->p < r->end && *r->p == ',') {
+            r->p++;
+            continue;
+        }
+        if (!expect(r, ']')) return false;
+        cfg->has_settings = true;
+        return true;
+    }
+}
+
 static bool parse_frontend_object(reader_t * r, frontend_config_t * cfg) {
     if (!expect(r, '{')) return false;
     skip_ws(r);
@@ -193,6 +216,10 @@ static bool parse_frontend_object(reader_t * r, frontend_config_t * cfg) {
             if (!parse_buttons(r, cfg)) return false;
         } else if (strcmp(key, "options") == 0) {
             if (!parse_options(r, cfg->options, &cfg->option_count)) return false;
+        } else if (strcmp(key, "option_defaults") == 0) {
+            if (!parse_options(r, cfg->defaults, &cfg->default_count)) return false;
+        } else if (strcmp(key, "settings") == 0) {
+            if (!parse_settings(r, cfg)) return false;
         } else if (strcmp(key, "skip_options") == 0) {
             if (!parse_options(r, cfg->skip_options, &cfg->skip_option_count)) return false;
         } else if (strcmp(key, "audio_stretch") == 0) {
@@ -237,6 +264,17 @@ static bool parse_frontend_object(reader_t * r, frontend_config_t * cfg) {
             memcpy(number, start, n); number[n] = '\0';
             if (!frontend_config_parse_audio_buffer_ms(number, &cfg->audio_buffer_ms))
                 return fail(r, "audio_buffer_ms must be an integer from 0 to 2000");
+        } else if (strcmp(key, "bt_buffer_ms") == 0) {
+            char number[16];
+            if (!read_scalar_text(r, number, sizeof(number)) ||
+                !frontend_config_parse_audio_buffer_ms(number, &cfg->bt_buffer_ms))
+                return fail(r, "bt_buffer_ms must be an integer from 0 to 2000");
+        } else if (strcmp(key, "volume_keys") == 0) {
+            char mode[16];
+            if (!read_string(r, mode, sizeof(mode))) return false;
+            if (strcmp(mode, "buttons") == 0) cfg->volume_keys = false;
+            else if (strcmp(mode, "volume") == 0) cfg->volume_keys = true;
+            else return fail(r, "volume_keys must be buttons or volume");
         } else if (strcmp(key, "frameskip") == 0) {
             char mode[16];
             if (!read_string(r, mode, sizeof(mode))) return false;
@@ -259,6 +297,7 @@ void frontend_config_default(frontend_config_t * cfg) {
                    (1u << RETRO_DEVICE_ID_JOYPAD_SELECT) | (1u << RETRO_DEVICE_ID_JOYPAD_START);
     cfg->game_height_percent = 68;
     cfg->audio_buffer_ms = 46;
+    cfg->bt_buffer_ms = AUDIO_POLICY_BT_BUFFER_MS_DEFAULT;
     cfg->code_residency = true;
 }
 
@@ -303,6 +342,10 @@ static const char * find_option(const frontend_option_t * table, int count, cons
 
 const char * frontend_config_option(const frontend_config_t * cfg, const char * key) {
     return find_option(cfg->options, cfg->option_count, key);
+}
+
+const char * frontend_config_option_default(const frontend_config_t * cfg, const char * key) {
+    return find_option(cfg->defaults, cfg->default_count, key);
 }
 
 const char * frontend_config_skip_option(const frontend_config_t * cfg, const char * key) {

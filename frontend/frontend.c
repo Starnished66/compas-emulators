@@ -14,11 +14,18 @@
 #include "frontend.h"
 
 #include "config.h"
+#include "fileio.h"
+#include "controls.h"
+#include "settings.h"
+#include "settings_ui.h"
 #include "glyph5x7.h"
 #include "present.h"
 #include "video_scale.h"
 #include "residency.h"
 #include "audio_policy.h"
+#include "audio_pipe.h"
+#include "audio_route.h"
+#include "audio_volume.h"
 #include "stretch.h"
 #include "xrun.h"
 #include "libretro.h"
@@ -69,6 +76,8 @@ static enum retro_pixel_format pixfmt = RETRO_PIXEL_FORMAT_0RGB1555;
 static char save_dir[512] = ".";
 static char emu_dir[512] = ".";        /* the emulator's own folder: system directory and emulator.json */
 static frontend_config_t cfg;
+static settings_t settings;            /* the player's grid and core option choices */
+static char settings_path[560];
 static bool variables_dirty;           /* answer GET_VARIABLE_UPDATE once after loading */
 static bool video_skip;                /* the video of the frame being run is not wanted (frameskip) */
 
@@ -114,6 +123,9 @@ static bool capture_frame;           /* video_cb also stores the frame in shadow
 
 static void relayout_for_game(void);
 static void fb_claim(void);
+/* Copy of the controls layout for the presenter thread, updated under fb_claim. */
+static controls_t hint_lay;
+static void draw_corner_hints(uint16_t * px, int stride, int rows);
 static void fb_release(void);
 static bool present_frame(const void * data, unsigned w, unsigned h, size_t pitch);
 static bool presenting;
@@ -131,6 +143,7 @@ static void build_maps(int src_w, int src_h) {
     draw_w = main_scale.draw_w;
     draw_x0 = main_scale.draw_x0;
     game_h = main_scale.game_h;
+    video_scale_set_grid(&main_scale, settings.grid);
 }
 
 static video_scale_format_t scale_format(enum retro_pixel_format format) {
@@ -171,6 +184,7 @@ static void video_cb(const void * data, unsigned w, unsigned h, size_t pitch) {
         }
         scale_ns_total += now_ns() - t0;
         if (capture_frame) shadow_rows = game_h;
+        else draw_corner_hints(surf, surf_stride, game_h);
     }
     video_frames++;
 }
@@ -217,6 +231,7 @@ _Static_assert(FRONTEND_TEST_PCM_AVAIL_MIN_FRAMES > 0,
 #endif
 
 static struct pcm * pcm;
+static audio_pipe_t out_pipe;        /* the aplay output of a Bluetooth or USB route */
 static unsigned audio_active_period = AUDIO_POLICY_SAFE_PERIOD_FRAMES;
 static unsigned audio_short_underrun_base;
 static bool audio_forced_safe;
@@ -226,9 +241,15 @@ static uint32_t stretch_ratio_q16 = STRETCH_Q16_ONE;
 static double stretch_next_log;      /* audio seconds of the next periodic log line */
 #endif
 
+/* Where the player routed the audio (audio_route.h); wired unless the open below finds a usable
+ * Bluetooth or USB route, and wired again for the rest of the session if that output fails. */
+static audio_route_t route;
+
 /* The codec only has the usual rates. A core with another one (gpSP renders
  * at 32768 or 65536 Hz) is resampled to 48000 Hz with linear interpolation. */
 static unsigned device_rate_for(unsigned rate) {
+    /* A Bluetooth route has one rate it may be opened at, whatever the core does. */
+    if (route.kind == AUDIO_ROUTE_BLUETOOTH) return route.rate;
     static const unsigned standard[] = { 8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000 };
     for (size_t i = 0; i < sizeof(standard) / sizeof(standard[0]); i++)
         if (rate == standard[i]) return rate;
@@ -378,9 +399,44 @@ static bool audio_open_device_period(unsigned period, bool retry_busy) {
     }
 }
 
-static bool audio_open(unsigned rate) {
-    stretch_on = cfg.audio_stretch;
-    if (!resample_init(rate)) return false;
+/* Reads the route once. Anything malformed stays wired, with the reason logged. */
+static void audio_route_load(void) {
+    static bool loaded;
+    if (loaded) return;
+    loaded = true;
+    const char * problem;
+    audio_route_parse(getenv("COMPAS_AUDIO_OUTPUT"), getenv("COMPAS_AUDIO_DEVICE"), getenv("COMPAS_AUDIO_RATE"),
+                      getenv("COMPAS_AUDIO_GAIN"), &route, &problem);
+    if (problem) runner_log("audio: ignoring the COMPAS_AUDIO_* routing (%s); using the wired output", problem);
+    else if (route.kind == AUDIO_ROUTE_BLUETOOTH)
+        runner_log("audio: route bluetooth, device %s, fixed rate %u Hz", route.device, route.rate);
+    else if (route.kind == AUDIO_ROUTE_USB)
+        runner_log("audio: route usb, device %s, gain %.4f", route.device, (double) route.gain_q16 / AUDIO_GAIN_ONE);
+    else runner_log("audio: route wired (card 0 device 0)");
+}
+
+/* Bluetooth takes bt_buffer_ms of buffer as four periods of whole frames; USB follows audio_buffer_ms
+ * like the wired path. */
+static bool audio_open_pipe(void) {
+    unsigned frames = route.kind == AUDIO_ROUTE_BLUETOOTH ?
+                      audio_policy_routed_period_frames(device_rate, cfg.bt_buffer_ms) :
+                      audio_policy_period_frames(device_rate, cfg.audio_buffer_ms);
+    out_pipe.device = route.device;
+    out_pipe.rate = device_rate;
+    out_pipe.period_us = (unsigned) ((uint64_t) frames * 1000000u / device_rate);
+    out_pipe.buffer_us = out_pipe.period_us * AUDIO_POLICY_PERIOD_COUNT;
+    out_pipe.log = runner_log;
+    if (!audio_pipe_open(&out_pipe)) return false;
+    /* The pause silence is written in chunks of this size, from a buffer of the largest legal period. */
+    audio_active_period = frames < AUDIO_POLICY_MAX_PERIOD_FRAMES ? frames : AUDIO_POLICY_MAX_PERIOD_FRAMES;
+    runner_log("audio: aplay %s at %u Hz, period %u frames (%u us), buffer %u us (device fill and underruns "
+               "are not readable here: audio_stretch is off, underruns are not counted)",
+               route.device, device_rate, frames, out_pipe.period_us, out_pipe.buffer_us);
+    return true;
+}
+
+/* The tinyalsa open with every wired policy: the requested period, then the safe one. */
+static bool audio_open_wired(void) {
     unsigned period = audio_forced_safe ? AUDIO_POLICY_SAFE_PERIOD_FRAMES :
                       audio_policy_period_frames(device_rate, cfg.audio_buffer_ms);
     bool short_request = period != AUDIO_POLICY_SAFE_PERIOD_FRAMES;
@@ -391,6 +447,20 @@ static bool audio_open(unsigned rate) {
         period = audio_policy_open_fallback(period, false);
     }
     return audio_open_device_period(period, true);
+}
+
+static bool audio_open(unsigned rate) {
+    audio_route_load();
+    stretch_on = cfg.audio_stretch && route.kind == AUDIO_ROUTE_WIRED;
+    if (!resample_init(rate)) return false;
+    if (route.kind != AUDIO_ROUTE_WIRED) {
+        if (audio_open_pipe()) return true;
+        runner_log("audio: the routed output could not be opened; using the wired output instead");
+        memset(&route, 0, sizeof(route));
+        stretch_on = cfg.audio_stretch;
+        if (!resample_init(rate)) return false;
+    }
+    return audio_open_wired();
 }
 
 static void audio_restore_safe_period(void) {
@@ -441,10 +511,39 @@ static bool pcm_write_counted(const int16_t * data, unsigned frames) {
     return ok;
 }
 
+static bool audio_out_ready(void) {
+    return route.kind == AUDIO_ROUTE_WIRED ? pcm != NULL : !out_pipe.dead;
+}
+
+static void volume_persist(bool force) {
+    audio_volume_persist(now_ns() / 1000000u, force);
+}
+
+/* The routed output (Bluetooth or USB) is gone for good: leave it and play on the built-in output for
+ * the rest of the session, as a wired open at the start would. The frame that hit the failure is lost.
+ * The pipe's own bounded restart has already run, so this adds only the wired open's bounded retry. */
+static void audio_fall_back_to_wired(void) {
+    runner_log("audio: the %s output failed and could not be restarted; switching to the wired output",
+               route.kind == AUDIO_ROUTE_BLUETOOTH ? "bluetooth" : "usb");
+    audio_pipe_close(&out_pipe);
+    if (!audio_route_fall_back_to_wired(&route)) return;
+    stretch_on = cfg.audio_stretch;
+    if (resample_init(core_rate) && audio_open_wired()) runner_log("audio: now playing on the wired output");
+    else runner_log("audio: the wired output could not be opened either (continuing silent)");
+}
+
+/* The one write used by flush and the pause silence, whichever output is open. */
+static bool audio_write(const int16_t * data, unsigned frames) {
+    if (route.kind == AUDIO_ROUTE_WIRED) return pcm_write_counted(data, frames);
+    if (audio_pipe_write(&out_pipe, data, frames)) return true;
+    audio_fall_back_to_wired();
+    return false;
+}
+
 /* False when the write failed, so the caller paces the frame itself. */
 static bool audio_flush(void) {
-    bool ok = pcm != NULL;
-    const int16_t * out = audio_buf;
+    bool ok = audio_out_ready();
+    int16_t * out = audio_buf;
     size_t frames = audio_buf_frames;
     if (audio_buf_frames) {
         if (device_rate != core_rate || stretch_ratio_q16 != STRETCH_Q16_ONE) {
@@ -458,7 +557,9 @@ static bool audio_flush(void) {
             resample_pos = 1ull << 32;
         }
     }
-    if (pcm && frames) ok = pcm_write_counted(out, (unsigned) frames);
+    audio_gain_apply(out, frames * 2, audio_volume_combine(audio_volume_current_gain_q16(), audio_route_output_gain(&route)));
+    volume_persist(false);
+    if (audio_out_ready() && frames) ok = audio_write(out, (unsigned) frames);
     if (ok && pcm && frames && stretch_on) {
         const int fill = device_fill();
         if (fill >= 0) {
@@ -481,13 +582,20 @@ static bool audio_flush(void) {
  * does. False when there is no working device and the caller must sleep. */
 static bool audio_silence(void) {
     static const int16_t quiet[AUDIO_POLICY_MAX_PERIOD_FRAMES * 2];
-    if (!pcm) return false;
-    return pcm_write_counted(quiet, audio_active_period);
+    volume_persist(false);
+    if (!audio_out_ready()) return false;
+    return audio_write(quiet, audio_active_period);
 }
 
 static void audio_close(void) {
+    volume_persist(true);
     if (pcm) pcm_close(pcm);
     pcm = NULL;
+    if (route.kind != AUDIO_ROUTE_WIRED) {
+        audio_pipe_close(&out_pipe);
+        runner_log("audio: aplay output closed; device underruns are not measured on this route (counted as 0)");
+        return;
+    }
     runner_log("audio: real underruns %u (ALSA EPIPE on write), suspends %u, prepare recoveries %u, write errors %u",
                audio_xr.underruns, audio_xr.suspends, audio_xr.prepares, audio_xr.errors);
     if (stretch_on && stretch.seconds > 0) {
@@ -611,6 +719,7 @@ static void show_native_frame(void * ctx, const uint16_t * pixels, int rows) {
     if (display_scale.src_w != (int) frame.w || display_scale.src_h != (int) frame.h) {
         if (!video_scale_init(&display_scale, (int) frame.w, (int) frame.h, surf_w, max_game_h)) return;
     }
+    video_scale_set_grid(&display_scale, settings.grid);
     uint64_t t0 = now_ns();
     if (!video_scale_render(&display_scale, src, pitch, scale_format(frame.format), display_pixels,
                             (size_t) surf_stride)) return;
@@ -618,6 +727,7 @@ static void show_native_frame(void * ctx, const uint16_t * pixels, int rows) {
     pthread_mutex_lock(&video_stats_lock);
     presenter_scale_ns += scale_ns;
     pthread_mutex_unlock(&video_stats_lock);
+    draw_corner_hints(display_pixels, surf_stride, display_scale.game_h);
     fb_show(NULL, display_pixels, display_scale.game_h);
 }
 
@@ -783,49 +893,12 @@ static void fb_close(void) {
 
 /* ---- touch controls ----
  *
- * The control area is every row below the scaled game. Sizes and positions
- * are fractions of the smaller side of that area, so the same layout fits
- * the 480x800, 480x720 and 320x480 panels. All coordinates here are local
- * to the control area. Which buttons exist comes from the emulator's
- * "frontend" settings: face buttons A/B (and X/Y as a diamond) on the right,
- * L and R as wide bars along the top edge, SELECT and START small at the
- * bottom. The D-pad is always there. */
+ * The control area is every row below the scaled game; frontend/controls.c
+ * lays it out and draws it, and answers touches from the same geometry.
+ * Which buttons exist comes from the emulator's "frontend" settings. The
+ * D-pad is always there. */
 
-#define COLOR_PANEL 0x18E3
-#define COLOR_DPAD 0x39E7
-#define COLOR_DPAD_ARM 0x6B4D
-#define COLOR_BUTTON_FACE 0xA145
-#define COLOR_BUTTON_META 0x6B4D
-#define COLOR_LABEL 0xFFFF
-#define COLOR_LABEL_DIM 0xC618
-
-#define MAX_FACE 4
-#define MAX_META 2
-#define MAX_BARS 2
-
-typedef struct {
-    int cx, cy, r;
-    unsigned bit;
-    const char * label;
-} pad_button_t;
-
-typedef struct {
-    int x0, y0, x1, y1;
-    unsigned bit;
-    const char * label;
-} pad_bar_t;
-
-static struct {
-    int top, w, h;                   /* control area on the screen */
-    int dpad_cx, dpad_cy, dpad_r, dpad_arm, dpad_dead, dpad_reach;
-    pad_button_t face[MAX_FACE];     /* A, B, X, Y as configured */
-    int face_count;
-    pad_button_t meta[MAX_META];     /* SELECT, START as configured */
-    int meta_count;
-    pad_bar_t bars[MAX_BARS];        /* L, R */
-    int bar_count;
-    int button_reach, face_scale, meta_scale, bar_scale, meta_label_dy;
-} lay;
+static controls_t lay;
 
 static bool has_button(unsigned id) {
     return (cfg.buttons >> id) & 1u;
@@ -838,134 +911,20 @@ static uint16_t pad_mask(void) {
     return (uint16_t) (m | cfg.buttons);
 }
 
-static int scale_for(int r, int divisor) {
-    return r / divisor > 1 ? r / divisor : 1;
+/* Every picture repaint covers the corner zones, so the hint is drawn after the
+ * picture on each frame (in the presenter thread, into its own buffer, before the
+ * copy to the screen): a few hundred pixels, and nothing flickers. */
+static void draw_corner_hints(uint16_t * px, int stride, int rows) {
+    if (hint_lay.top != rows) return;
+    canvas_t c = { px, stride, rows };
+    controls_draw_hints(&c, &hint_lay);
 }
 
 static void layout_controls(int top) {
-    memset(&lay, 0, sizeof(lay));
-    lay.top = top;
-    lay.w = surf_w;
-    lay.h = surf_h - top;
-    /* The smaller side, but at most 85% of the width so the D-pad circle (a quarter of
-     * the width from the left edge) stays on screen when the control area is tall. */
-    int m = lay.w * 85 / 100 < lay.h ? lay.w * 85 / 100 : lay.h;
-    lay.dpad_r = m * 28 / 100;
-    lay.dpad_cx = lay.w / 4;
-    lay.dpad_cy = lay.h * 46 / 100;
-    lay.dpad_arm = lay.dpad_r * 29 / 100;
-    lay.dpad_dead = m * 5 / 100;
-    lay.dpad_reach = lay.dpad_r + m * 8 / 100;
-    lay.button_reach = m * 4 / 100;
-
-    bool diamond = has_button(RETRO_DEVICE_ID_JOYPAD_X) || has_button(RETRO_DEVICE_ID_JOYPAD_Y);
-    int face_r = diamond ? m * 10 / 100 : m * 13 / 100;
-    lay.face_scale = scale_for(face_r, 8);
-    if (diamond) {
-        /* SNES positions: Y left, X top, A right, B bottom. */
-        int cx = lay.w * 73 / 100, cy = lay.dpad_cy, d = m * 17 / 100;
-        static const struct { unsigned bit; int dx, dy; const char * label; } slots[] = {
-            { RETRO_DEVICE_ID_JOYPAD_Y, -1, 0, "Y" }, { RETRO_DEVICE_ID_JOYPAD_X, 0, -1, "X" },
-            { RETRO_DEVICE_ID_JOYPAD_A, 1, 0, "A" },  { RETRO_DEVICE_ID_JOYPAD_B, 0, 1, "B" },
-        };
-        for (size_t i = 0; i < sizeof(slots) / sizeof(slots[0]); i++)
-            if (has_button(slots[i].bit))
-                lay.face[lay.face_count++] = (pad_button_t) { cx + slots[i].dx * d, cy + slots[i].dy * d, face_r,
-                                                              slots[i].bit, slots[i].label };
-    } else {
-        bool a = has_button(RETRO_DEVICE_ID_JOYPAD_A), b = has_button(RETRO_DEVICE_ID_JOYPAD_B);
-        if (a)
-            lay.face[lay.face_count++] = (pad_button_t) { a && b ? lay.w * 855 / 1000 : lay.w * 74 / 100,
-                                                          a && b ? lay.dpad_cy - m * 10 / 100 : lay.dpad_cy,
-                                                          face_r, RETRO_DEVICE_ID_JOYPAD_A, "A" };
-        if (b)
-            lay.face[lay.face_count++] = (pad_button_t) { a && b ? lay.w * 625 / 1000 : lay.w * 74 / 100,
-                                                          a && b ? lay.dpad_cy + m * 10 / 100 : lay.dpad_cy,
-                                                          face_r, RETRO_DEVICE_ID_JOYPAD_B, "B" };
-    }
-
-    int meta_r = m * 85 / 1000;
-    lay.meta_scale = (m + 50) / 150;
-    lay.meta_label_dy = meta_r + m * 4 / 100 + 7 * lay.meta_scale / 2;
-    int meta_cy = lay.h - meta_r - m * 5 / 100;
-    bool sel = has_button(RETRO_DEVICE_ID_JOYPAD_SELECT), sta = has_button(RETRO_DEVICE_ID_JOYPAD_START);
-    int meta_dx = sel && sta ? lay.w * 104 / 1000 : 0;
-    if (sel && sta) {
-        /* Half of each label plus one character cell of gap must fit between
-         * the two centers, or the labels run into each other. */
-        int half_widths = ((6 + 5) * GLYPH5X7_CELL_W - 2 * GLYPH5X7_SPACING) / 2;
-        int fit = meta_dx * 2 / (half_widths + GLYPH5X7_CELL_W);
-        if (fit < lay.meta_scale) lay.meta_scale = fit > 1 ? fit : 1;
-        lay.meta_label_dy = meta_r + m * 4 / 100 + 7 * lay.meta_scale / 2;
-    }
-    if (sel)
-        lay.meta[lay.meta_count++] = (pad_button_t) { lay.w / 2 - meta_dx, meta_cy, meta_r,
-                                                      RETRO_DEVICE_ID_JOYPAD_SELECT, "SELECT" };
-    if (sta)
-        lay.meta[lay.meta_count++] = (pad_button_t) { lay.w / 2 + meta_dx, meta_cy, meta_r,
-                                                      RETRO_DEVICE_ID_JOYPAD_START, "START" };
-
-    int gap = m * 12 / 1000 + 2, bar_h = m * 12 / 100;
-    lay.bar_scale = scale_for(bar_h, 10);
-    if (has_button(RETRO_DEVICE_ID_JOYPAD_L))
-        lay.bars[lay.bar_count++] = (pad_bar_t) { gap, gap, lay.w * 42 / 100, gap + bar_h, RETRO_DEVICE_ID_JOYPAD_L, "L" };
-    if (has_button(RETRO_DEVICE_ID_JOYPAD_R))
-        lay.bars[lay.bar_count++] = (pad_bar_t) { lay.w * 58 / 100, gap, lay.w - gap, gap + bar_h, RETRO_DEVICE_ID_JOYPAD_R, "R" };
-}
-
-typedef struct {
-    uint16_t * px;
-    int w, h;
-} canvas_t;
-
-static void fill_rect(canvas_t * c, int x0, int y0, int x1, int y1, uint16_t color) {
-    for (int y = y0 < 0 ? 0 : y0; y < y1 && y < c->h; y++)
-        for (int x = x0 < 0 ? 0 : x0; x < x1 && x < c->w; x++) c->px[(size_t) y * c->w + x] = color;
-}
-
-static void fill_circle(canvas_t * c, int cx, int cy, int r, uint16_t color) {
-    for (int dy = -r; dy <= r; dy++) {
-        int half = (int) sqrt((double) (r * r - dy * dy));
-        fill_rect(c, cx - half, cy + dy, cx + half + 1, cy + dy + 1, color);
-    }
-}
-
-/* Draws text centered on (cx, cy) at an integer scale. */
-static void draw_text(canvas_t * c, int cx, int cy, const char * text, int scale, uint16_t color) {
-    int width = (int) strlen(text) * GLYPH5X7_CELL_W * scale - GLYPH5X7_SPACING * scale;
-    int x0 = cx - width / 2, y0 = cy - GLYPH5X7_ROWS * scale / 2;
-    for (; *text; text++, x0 += GLYPH5X7_CELL_W * scale) {
-        const uint8_t * rows = glyph5x7_rows(*text);
-        for (int row = 0; row < GLYPH5X7_ROWS; row++)
-            for (int col = 0; col < GLYPH5X7_COLS; col++)
-                if (rows[row] & (1u << (GLYPH5X7_COLS - 1 - col)))
-                    fill_rect(c, x0 + col * scale, y0 + row * scale, x0 + (col + 1) * scale,
-                              y0 + (row + 1) * scale, color);
-    }
-}
-
-static void render_controls(canvas_t * c) {
-    fill_rect(c, 0, 0, c->w, c->h, COLOR_PANEL);
-    fill_circle(c, lay.dpad_cx, lay.dpad_cy, lay.dpad_r, COLOR_DPAD);
-    int inset = lay.dpad_r * 10 / 100;
-    fill_rect(c, lay.dpad_cx - lay.dpad_arm, lay.dpad_cy - lay.dpad_r + inset,
-              lay.dpad_cx + lay.dpad_arm, lay.dpad_cy + lay.dpad_r - inset, COLOR_DPAD_ARM);
-    fill_rect(c, lay.dpad_cx - lay.dpad_r + inset, lay.dpad_cy - lay.dpad_arm,
-              lay.dpad_cx + lay.dpad_r - inset, lay.dpad_cy + lay.dpad_arm, COLOR_DPAD_ARM);
-    for (int i = 0; i < lay.face_count; i++)
-        fill_circle(c, lay.face[i].cx, lay.face[i].cy, lay.face[i].r, COLOR_BUTTON_FACE);
-    for (int i = 0; i < lay.meta_count; i++)
-        fill_circle(c, lay.meta[i].cx, lay.meta[i].cy, lay.meta[i].r, COLOR_BUTTON_META);
-    for (int i = 0; i < lay.bar_count; i++) {
-        const pad_bar_t * b = &lay.bars[i];
-        fill_rect(c, b->x0, b->y0, b->x1, b->y1, COLOR_BUTTON_META);
-        draw_text(c, (b->x0 + b->x1) / 2, (b->y0 + b->y1) / 2, b->label, lay.bar_scale, COLOR_LABEL);
-    }
-    for (int i = 0; i < lay.face_count; i++)
-        draw_text(c, lay.face[i].cx, lay.face[i].cy, lay.face[i].label, lay.face_scale, COLOR_LABEL);
-    for (int i = 0; i < lay.meta_count; i++)
-        draw_text(c, lay.meta[i].cx, lay.meta[i].cy - lay.meta_label_dy, lay.meta[i].label,
-                  lay.meta_scale, COLOR_LABEL_DIM);
+    controls_layout(&lay, surf_w, surf_h, top, cfg.buttons);
+    fb_claim();
+    hint_lay = lay;
+    fb_release();
 }
 
 /* Paints both pages: the game's rows above (black, or the saved frame when
@@ -979,7 +938,7 @@ static bool draw_screen(bool restore_game) {
         free(black);
         return false;
     }
-    render_controls(&c);
+    controls_render(&c, &lay);
     bool game = restore_game && shadow && shadow_rows == lay.top;
     fb_claim();
     for (int page = 0; page < fb_pages; page++) {
@@ -1000,39 +959,6 @@ static void relayout_for_game(void) {
     if (fb_fd < 0) return;
     layout_controls(game_h);
     if (!draw_screen(false)) runner_log("out of memory");
-}
-
-/* Joypad bits pressed by one contact at screen position (x, y). */
-static uint16_t touch_bits(int x, int y) {
-    y -= lay.top;
-    if (y < 0) return 0;
-    for (int i = 0; i < lay.bar_count; i++) {
-        const pad_bar_t * b = &lay.bars[i];
-        int g = lay.button_reach;
-        if (x >= b->x0 - g && x < b->x1 + g && y >= b->y0 - g && y < b->y1 + g) return (uint16_t) (1u << b->bit);
-    }
-    int dx = x - lay.dpad_cx, dy = y - lay.dpad_cy;
-    if (dx * dx + dy * dy <= lay.dpad_reach * lay.dpad_reach) {
-        int ax = abs(dx), ay = abs(dy);
-        if (ax < lay.dpad_dead && ay < lay.dpad_dead) return 0;
-        uint16_t bits = 0;
-        /* 8-way: a diagonal counts once the minor axis exceeds ~40% of the major. */
-        if (ax * 5 >= ay * 2) bits |= 1u << (dx < 0 ? RETRO_DEVICE_ID_JOYPAD_LEFT : RETRO_DEVICE_ID_JOYPAD_RIGHT);
-        if (ay * 5 >= ax * 2) bits |= 1u << (dy < 0 ? RETRO_DEVICE_ID_JOYPAD_UP : RETRO_DEVICE_ID_JOYPAD_DOWN);
-        return bits;
-    }
-    /* Round buttons: the nearest one whose reach covers the contact. */
-    const pad_button_t * best = NULL;
-    int best_d2 = 0;
-    for (int i = 0; i < lay.face_count + lay.meta_count; i++) {
-        const pad_button_t * b = i < lay.face_count ? &lay.face[i] : &lay.meta[i - lay.face_count];
-        int bx = x - b->cx, by = y - b->cy, r = b->r + lay.button_reach, d2 = bx * bx + by * by;
-        if (d2 <= r * r && (!best || d2 < best_d2)) {
-            best = b;
-            best_d2 = d2;
-        }
-    }
-    return best ? (uint16_t) (1u << best->bit) : 0;
 }
 
 /* ---- input ---- */
@@ -1087,7 +1013,7 @@ static bool bit_set(const unsigned long * bits, int n) {
     return (bits[n / (8 * sizeof(long))] >> (n % (8 * sizeof(long)))) & 1;
 }
 
-/* Physical keys. Volume up/down are A/B and play/pause is START whatever the
+/* Physical keys. Volume up/down are A/B (or, with "volume_keys": "volume", the in-game volume) and play/pause is START whatever the
  * core. Previous and next are SELECT and A by default (the NES layout); with
  * L/R buttons they become L and R (SELECT stays on the touch screen), and with
  * X/Y buttons but no L/R, next becomes X. A key whose button the emulator does
@@ -1096,8 +1022,8 @@ static int key_to_pad_bit(int code) {
     bool shoulders = has_button(RETRO_DEVICE_ID_JOYPAD_L) || has_button(RETRO_DEVICE_ID_JOYPAD_R);
     bool extra_face = has_button(RETRO_DEVICE_ID_JOYPAD_X) || has_button(RETRO_DEVICE_ID_JOYPAD_Y);
     switch (code) {
-        case KEY_VOLUMEUP: return RETRO_DEVICE_ID_JOYPAD_A;
-        case KEY_VOLUMEDOWN: return RETRO_DEVICE_ID_JOYPAD_B;
+        case KEY_VOLUMEUP: return cfg.volume_keys ? -1 : RETRO_DEVICE_ID_JOYPAD_A;
+        case KEY_VOLUMEDOWN: return cfg.volume_keys ? -1 : RETRO_DEVICE_ID_JOYPAD_B;
         case KEY_PLAYPAUSE: return RETRO_DEVICE_ID_JOYPAD_START;
         case KEY_PREVIOUSSONG: return shoulders ? RETRO_DEVICE_ID_JOYPAD_L : RETRO_DEVICE_ID_JOYPAD_SELECT;
         case KEY_NEXTSONG:
@@ -1193,8 +1119,8 @@ static void recompute_pad(void) {
         for (int j = 0; j < MAX_CONTACTS; j++) {
             const contact_t * c = &devs[i].contacts[j];
             if (c->id >= 0)
-                bits |= touch_bits(scale_axis(&devs[i], c->x, &devs[i].abs_x, surf_w),
-                                   scale_axis(&devs[i], c->y, &devs[i].abs_y, surf_h));
+                bits |= controls_touch(&lay, scale_axis(&devs[i], c->x, &devs[i].abs_x, surf_w),
+                                       scale_axis(&devs[i], c->y, &devs[i].abs_y, surf_h));
         }
     pad_bits = bits;
 }
@@ -1231,6 +1157,13 @@ static void handle_key(input_dev_t * d, const struct input_event * ev) {
         bool was_down = keys_down[ev->code / 8] & mask;
         if (ev->value && !was_down) { keys_down[ev->code / 8] |= mask; keys_down_count++; }
         else if (!ev->value && was_down) { keys_down[ev->code / 8] &= (unsigned char) ~mask; keys_down_count--; }
+    }
+    if (cfg.volume_keys && (ev->code == KEY_VOLUMEUP || ev->code == KEY_VOLUMEDOWN)) {
+        if (ev->value) {   /* a press or a held key's repeat */
+            unsigned step = audio_volume_step_change(ev->code == KEY_VOLUMEUP ? 1 : -1);
+            runner_log("audio: volume %u of %u", step, audio_volume_step_count());
+        }
+        return;
     }
     int bit = key_to_pad_bit(ev->code);
     if (bit >= 0) {
@@ -1489,6 +1422,28 @@ static void frameskip_suspend(void) {
 
 static bool av_pending;                /* SET_SYSTEM_AV_INFO arrived: the main loop re-reads timing */
 
+/* Keeps the core's option list for the settings page. Pinned options are kept out
+ * of it; with a "settings" list in the manifest only those options are shown, in
+ * that order. */
+static void collect_variables(const struct retro_variable * vars) {
+    settings_clear_options(&settings);
+    for (; vars && vars->key; vars++) {
+        bool pinned = frontend_config_option(&cfg, vars->key) || frontend_config_skip_option(&cfg, vars->key);
+        settings_add_variable(&settings, vars->key, vars->value, frontend_config_option_default(&cfg, vars->key), pinned);
+    }
+    if (cfg.has_settings) {
+        const char * keys[FRONTEND_MAX_OPTIONS];
+        for (int i = 0; i < cfg.settings_count; i++) keys[i] = cfg.settings[i];
+        settings_show_only(&settings, keys, cfg.settings_count);
+        for (int i = 0; i < cfg.settings_count; i++) {
+            const settings_option_t * o = settings_find(&settings, keys[i]);
+            if (!o) runner_log("settings: the core has no option %s", keys[i]);
+            else if (o->hidden) runner_log("settings: option %s is pinned", keys[i]);
+        }
+    }
+    runner_log("core options: %d, %d listed in the settings", settings.option_count, settings_listed_count(&settings));
+}
+
 static bool env_cb(unsigned cmd, void * data) {
     switch (cmd) {
         case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT: {
@@ -1517,9 +1472,10 @@ static bool env_cb(unsigned cmd, void * data) {
             if (var && var->key) {
                 if (video_skip) value = frontend_config_skip_option(&cfg, var->key);
                 if (!value) value = frontend_config_option(&cfg, var->key);
+                if (!value) value = settings_effective_value(&settings, var->key);
             }
             if (var) var->value = value;
-            return value != NULL; /* unknown keys: the core keeps its own default */
+            return value != NULL; /* only keys the core never listed get no answer */
         }
         case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
             *(bool *) data = variables_dirty;
@@ -1537,9 +1493,11 @@ static bool env_cb(unsigned cmd, void * data) {
         case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO:
             av_pending = true;
             return true;
-        /* Accepted and ignored: the frontend has no option menu, the answers
-         * come from emulator.json. */
         case RETRO_ENVIRONMENT_SET_VARIABLES:
+            collect_variables(data);
+            return true;
+        /* Accepted and ignored: without GET_CORE_OPTIONS_VERSION the cores
+         * list their options through SET_VARIABLES. */
         case RETRO_ENVIRONMENT_SET_CORE_OPTIONS:
         case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL:
         case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2:
@@ -1554,24 +1512,6 @@ static bool env_cb(unsigned cmd, void * data) {
         default:
             return false;
     }
-}
-
-static void * read_file(const char * path, size_t * len) {
-    *len = 0;
-    FILE * f = fopen(path, "rb");
-    if (!f) return NULL;
-    void * buf = NULL;
-    long n = -1;
-    if (fseek(f, 0, SEEK_END) == 0 && (n = ftell(f)) > 0 && fseek(f, 0, SEEK_SET) == 0) {
-        buf = malloc((size_t) n);
-        if (buf && fread(buf, 1, (size_t) n, f) != (size_t) n) {
-            free(buf);
-            buf = NULL;
-        }
-    }
-    fclose(f);
-    if (buf) *len = (size_t) n;
-    return buf;
 }
 
 /* "<rom without extension><suffix>", next to the ROM. */
@@ -1611,23 +1551,10 @@ static void battery_load(const char * rom) {
     free(staged);
 }
 
-/* Temp file plus rename, so a power loss never leaves a truncated save. */
 static bool write_file_atomic(const char * path, const void * mem, size_t n) {
-    char tmp[648];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    FILE * f = fopen(tmp, "wb");
-    if (!f) {
-        runner_log("cannot write %s: %s", tmp, strerror(errno));
-        return false;
-    }
-    bool ok = fwrite(mem, 1, n, f) == n && fflush(f) == 0 && fsync(fileno(f)) == 0;
-    ok = fclose(f) == 0 && ok;
-    if (!ok || rename(tmp, path) != 0) {
-        runner_log("saving %s failed", path);
-        unlink(tmp);
-        return false;
-    }
-    return true;
+    if (fileio_write_atomic(path, mem, n)) return true;
+    runner_log("saving %s failed: %s", path, strerror(errno));
+    return false;
 }
 
 static void battery_save(const char * rom) {
@@ -1673,7 +1600,7 @@ static bool state_load(const char * rom) {
     char path[640];
     save_path(rom, ".state", path, sizeof(path));
     size_t len;
-    void * buf = read_file(path, &len);
+    void * buf = fileio_read_all(path, &len);
     bool ok = buf && len == retro_serialize_size() && retro_unserialize(buf, len);
     free(buf);
     return ok;
@@ -1698,7 +1625,7 @@ static bool core_load(const char * rom, struct retro_system_av_info * av, void *
     size_t rom_len = 0;
     *rom_data = NULL;
     if (!si.need_fullpath) {
-        *rom_data = read_file(rom, &rom_len);
+        *rom_data = fileio_read_all(rom, &rom_len);
         if (!*rom_data) {
             runner_log("cannot read %s", rom);
             return false;
@@ -1758,8 +1685,12 @@ static void load_settings(const char * argv0) {
         snprintf(path, sizeof(path), "%s/emulator.json", dir[0] ? dir : "/");
         if (file_exists(path)) snprintf(emu_dir, sizeof(emu_dir), "%s", dir[0] ? dir : "/");
     }
+    audio_volume_init(emu_dir);
+    settings_init(&settings);
+    snprintf(settings_path, sizeof(settings_path), "%s/%s", emu_dir, SETTINGS_FILE);
+    settings_load(&settings, settings_path);
     size_t len;
-    char * json = read_file(path, &len);
+    char * json = fileio_read_all(path, &len);
     if (!json) {
         runner_log("no emulator.json in %s: default settings", emu_dir);
         return;
@@ -1935,86 +1866,6 @@ static int run_bench(const char * rom, long frames) {
     return 0;
 }
 
-/* ---- layout self-check ---- */
-
-/* Lays the controls out for a screen and a set of buttons and checks that
- * everything fits inside the control area, nothing overlaps, and touching the
- * middle of each control presses exactly that control. */
-bool frontend_layout_check(int width, int height, int game_height, uint32_t buttons, char * error, size_t error_size) {
-    int saved_w = surf_w, saved_h = surf_h;
-    frontend_config_t saved_cfg = cfg;
-    surf_w = width;
-    surf_h = height;
-    cfg.buttons = buttons;
-    layout_controls(game_height);
-    const char * why = NULL;
-    char detail[96] = "";
-
-    /* Each control is a circle (r > 0) or a rectangle (r == 0). */
-    typedef struct { int x0, y0, x1, y1, r; } shape_t;
-    shape_t shapes[1 + MAX_FACE + MAX_META + MAX_BARS];
-    unsigned bits[1 + MAX_FACE + MAX_META + MAX_BARS];
-    const char * names[1 + MAX_FACE + MAX_META + MAX_BARS];
-    int n = 0;
-    shapes[n] = (shape_t) { lay.dpad_cx - lay.dpad_r, lay.dpad_cy - lay.dpad_r, lay.dpad_cx + lay.dpad_r, lay.dpad_cy + lay.dpad_r, lay.dpad_r };
-    bits[n] = 99;
-    names[n++] = "D-pad";
-    for (int i = 0; i < lay.face_count + lay.meta_count; i++, n++) {
-        const pad_button_t * b = i < lay.face_count ? &lay.face[i] : &lay.meta[i - lay.face_count];
-        shapes[n] = (shape_t) { b->cx - b->r, b->cy - b->r, b->cx + b->r, b->cy + b->r, b->r };
-        bits[n] = b->bit;
-        names[n] = b->label;
-    }
-    for (int i = 0; i < lay.bar_count; i++, n++) {
-        const pad_bar_t * b = &lay.bars[i];
-        shapes[n] = (shape_t) { b->x0, b->y0, b->x1, b->y1, 0 };
-        bits[n] = b->bit;
-        names[n] = b->label;
-    }
-    for (int i = 0; !why && i < n; i++) {
-        if (shapes[i].x0 < 0 || shapes[i].y0 < 0 || shapes[i].x1 > lay.w || shapes[i].y1 > lay.h) {
-            why = "outside the control area";
-            snprintf(detail, sizeof(detail), "%s", names[i]);
-        }
-        for (int j = i + 1; !why && j < n; j++) {
-            const shape_t *p = &shapes[i], *q = &shapes[j];
-            bool hit;
-            if (p->r && q->r) {
-                long dx = (p->x0 + p->x1) / 2 - (q->x0 + q->x1) / 2, dy = (p->y0 + p->y1) / 2 - (q->y0 + q->y1) / 2;
-                hit = dx * dx + dy * dy < (long) (p->r + q->r) * (p->r + q->r);
-            } else if (p->r || q->r) {
-                const shape_t * circle = p->r ? p : q;
-                const shape_t * rect = p->r ? q : p;
-                int cx = (circle->x0 + circle->x1) / 2, cy = (circle->y0 + circle->y1) / 2;
-                int nx = cx < rect->x0 ? rect->x0 : cx > rect->x1 ? rect->x1 : cx;
-                int ny = cy < rect->y0 ? rect->y0 : cy > rect->y1 ? rect->y1 : cy;
-                hit = (long) (cx - nx) * (cx - nx) + (long) (cy - ny) * (cy - ny) < (long) circle->r * circle->r;
-            } else {
-                hit = p->x0 < q->x1 && q->x0 < p->x1 && p->y0 < q->y1 && q->y0 < p->y1;
-            }
-            if (hit) {
-                why = "controls overlap";
-                snprintf(detail, sizeof(detail), "%s and %s", names[i], names[j]);
-            }
-        }
-    }
-    for (int i = 1; !why && i < n; i++) {
-        int cx = (shapes[i].x0 + shapes[i].x1) / 2, cy = (shapes[i].y0 + shapes[i].y1) / 2;
-        if (touch_bits(cx, cy + lay.top) != (uint16_t) (1u << bits[i])) {
-            why = "touching the middle of a control does not press it";
-            snprintf(detail, sizeof(detail), "%s", names[i]);
-        }
-    }
-    if (!why && touch_bits(lay.dpad_cx + lay.dpad_r * 6 / 10, lay.dpad_cy + lay.top) != (1u << RETRO_DEVICE_ID_JOYPAD_RIGHT)) {
-        why = "the D-pad right arm does not press RIGHT";
-    }
-    if (why && error && error_size) snprintf(error, error_size, "%dx%d game %d buttons 0x%x: %s %s", width, height, game_height, buttons, why, detail);
-    surf_w = saved_w;
-    surf_h = saved_h;
-    cfg = saved_cfg;
-    return !why;
-}
-
 /* ---- pause menu ----
  *
  * Opened by a tap in the middle of the game or a short press of the power
@@ -2022,13 +1873,10 @@ bool frontend_layout_check(int width, int height, int game_height, uint32_t butt
  * audio device gets silence, so nothing buzzes and the watchdog heartbeat
  * keeps advancing. The game frame it opened over is dimmed behind the rows. */
 
-enum { ITEM_RESUME, ITEM_SAVE, ITEM_LOAD, ITEM_RESET, ITEM_EXIT, ITEM_COUNT };
-static const char * const item_label[ITEM_COUNT] = { "RESUME", "SAVE STATE", "LOAD STATE", "RESET", "EXIT" };
+enum { ITEM_RESUME, ITEM_SAVE, ITEM_LOAD, ITEM_SETTINGS, ITEM_RESET, ITEM_EXIT, ITEM_COUNT };
+static const char * const item_label[ITEM_COUNT] = { "RESUME", "SAVE STATE", "LOAD STATE", "SETTINGS", "RESET", "EXIT" };
 
 #define MENU_STATUS_NS 1200000000ull
-#define COLOR_MENU_ROW 0x2965
-#define COLOR_MENU_EDGE 0x8410
-#define COLOR_MENU_OFF 0x5AEB
 
 static struct {
     bool enabled[ITEM_COUNT];
@@ -2037,6 +1885,9 @@ static struct {
     char status[16];
     uint64_t status_until_ns;
 } menu;
+
+static settings_ui_t settings_page;    /* the settings page over the menu, while settings_page_open */
+static bool settings_page_open;
 
 static const char * current_rom;
 static bool resume_pending;            /* the main loop re-syncs its frame clock */
@@ -2055,15 +1906,12 @@ static void menu_layout(void) {
     menu.x1 = surf_w - menu.x0;
     for (int i = 0; i < ITEM_COUNT; i++) menu.y0[i] = top + i * (menu.row_h + gap);
     menu.status_y = top + total + gap + menu.row_h / 2;
-    int by_height = menu.row_h * 55 / 100 / GLYPH5X7_ROWS;
-    int by_width = (menu.x1 - menu.x0) * 85 / 100 / (10 * GLYPH5X7_CELL_W - GLYPH5X7_SPACING);
-    menu.scale = by_height < by_width ? by_height : by_width;
-    if (menu.scale < 1) menu.scale = 1;
+    menu.scale = text_fit_scale(menu.x1 - menu.x0, menu.row_h, 10);
 }
 
 static void menu_refresh_items(void) {
     bool states = state_supported();
-    menu.enabled[ITEM_RESUME] = menu.enabled[ITEM_RESET] = menu.enabled[ITEM_EXIT] = true;
+    menu.enabled[ITEM_RESUME] = menu.enabled[ITEM_SETTINGS] = menu.enabled[ITEM_RESET] = menu.enabled[ITEM_EXIT] = true;
     menu.enabled[ITEM_SAVE] = states;
     menu.enabled[ITEM_LOAD] = states && state_exists(current_rom);
 }
@@ -2089,7 +1937,7 @@ static void menu_compose(canvas_t * cv) {
         }
     }
     canvas_t controls = { c.px + (size_t) lay.top * surf_w, surf_w, lay.h };
-    render_controls(&controls);
+    controls_render(&controls, &lay);
     dim_565(controls.px, (size_t) surf_w * lay.h);
     for (int i = 0; i < ITEM_COUNT; i++) {
         int y0 = menu.y0[i], y1 = y0 + menu.row_h;
@@ -2105,7 +1953,8 @@ static void menu_compose(canvas_t * cv) {
 static bool menu_render(void) {
     canvas_t c = { malloc((size_t) surf_w * surf_h * 2), surf_w, surf_h };
     if (!c.px) return false;
-    menu_compose(&c);
+    if (settings_page_open) settings_ui_render(&settings_page, &c);
+    else menu_compose(&c);
     fb_claim();
     for (int page = 0; page < fb_pages; page++) {
         uint16_t * p = fb_page_ptr(page);
@@ -2150,6 +1999,7 @@ static void menu_begin(void) {
 
 static void menu_close(void) {
     menu_open = false;
+    settings_page_open = false;
     resume_pending = true;
     if (!draw_screen(true)) runner_log("out of memory");
     free(shadow);
@@ -2157,8 +2007,35 @@ static void menu_close(void) {
     shadow_rows = 0;
 }
 
+/* The grid only exists on exact 3x and 4x RGB565 pictures. */
+static bool grid_available(void) {
+    return video_scale_grid_factor(&main_scale, scale_format(pixfmt)) != 0;
+}
+
+static void settings_page_enter(void) {
+    settings_ui_open(&settings_page, &settings, surf_w, surf_h, grid_available());
+    settings_page_open = true;
+    menu_render();
+}
+
+/* Back to the menu: what changed is saved, the grid takes effect on the next frame
+ * and the core is told to read its options again. */
+static void settings_page_leave(void) {
+    settings_page_open = false;
+    fb_claim();
+    video_scale_set_grid(&main_scale, settings.grid);
+    fb_release();
+    variables_dirty = true;
+    if (settings.dirty && !settings_save(&settings, settings_path)) runner_log("cannot write %s", settings_path);
+    audio_volume_persist(now_ns() / 1000000u, true);
+    menu_render();
+}
+
 static void menu_activate(int item) {
     switch (item) {
+        case ITEM_SETTINGS:
+            settings_page_enter();
+            break;
         case ITEM_RESUME:
             menu_close();
             break;
@@ -2187,7 +2064,27 @@ static void menu_activate(int item) {
 
 /* One pass of the paused loop: react to the power key and to touches, keep
  * the audio device fed with silence. */
+static void settings_page_step(void) {
+    if (power_tap) {
+        power_tap = false;
+        settings_page_leave();
+        return;
+    }
+    if (gesture_result.done) {
+        gesture_result_t g = gesture_result;
+        gesture_result.done = false;
+        settings_ui_result_t r = settings_ui_touch(&settings_page, g.x0, g.y0, g.x, g.y);
+        if (r == SETTINGS_UI_BACK) settings_page_leave();
+        else if (r != SETTINGS_UI_NONE) menu_render();
+    }
+    if (!audio_silence()) usleep(16000);
+}
+
 static void menu_step(void) {
+    if (settings_page_open) {
+        settings_page_step();
+        return;
+    }
     if (power_tap) {
         power_tap = false;
         menu_close();
@@ -2209,17 +2106,17 @@ static void menu_step(void) {
     if (!audio_silence()) usleep(16000);
 }
 
-/* A short, still, single-finger touch in the middle third of the game area. */
+/* A short, still, single-finger touch in the pause menu zone in the middle of the game. */
 static bool tap_in_game_center(const gesture_result_t * g) {
     if (!g->tap || lay.top <= 0) return false;
-    int x_lo = surf_w / 3, x_hi = surf_w * 2 / 3, y_lo = lay.top / 3, y_hi = lay.top * 2 / 3;
-    return g->x0 >= x_lo && g->x0 < x_hi && g->y0 >= y_lo && g->y0 < y_hi;
+    return controls_in_menu_zone(&lay, g->x0, g->y0);
 }
 
-/* Writes the touch layout, or the pause menu over it, for a screen size to a
- * PPM file, so the drawing can be looked at without a device. The game area is
+/* Writes the touch layout, the pause menu over it or the settings page, for a
+ * screen size to a PPM file, so the drawing can be looked at without a device. The game area is
  * a flat grey stand-in. */
-bool frontend_preview(int width, int height, int game_height, uint32_t buttons, bool with_menu, const char * ppm_path) {
+bool frontend_preview(int width, int height, int game_height, uint32_t buttons, frontend_preview_view_t view,
+                      settings_t * sample, const char * ppm_path) {
     int saved_w = surf_w, saved_h = surf_h;
     frontend_config_t saved_cfg = cfg;
     surf_w = width;
@@ -2232,8 +2129,17 @@ bool frontend_preview(int width, int height, int game_height, uint32_t buttons, 
         canvas_t controls = { c.px + (size_t) lay.top * width, width, lay.h };
         for (int y = 0; y < lay.top; y++)
             for (int x = 0; x < width; x++) c.px[(size_t) y * width + x] = (uint16_t) (0x4208 + ((x / 16 + y / 16) & 1) * 0x0841);
-        render_controls(&controls);
-        if (with_menu) {
+        controls_render(&controls, &lay);
+        if (view == FRONTEND_PREVIEW_SETTINGS) {
+            /* the settings page is a screen of its own */
+            settings_ui_open(&settings_page, sample, width, height, true);
+            canvas_t out = { calloc((size_t) width * height, 2), width, height };
+            if (out.px) {
+                settings_ui_render(&settings_page, &out);
+                free(c.px);
+                c = out;
+            }
+        } else if (view == FRONTEND_PREVIEW_MENU) {
             current_rom = "";
             menu_layout();
             for (int i = 0; i < ITEM_COUNT; i++) menu.enabled[i] = i != ITEM_LOAD;
@@ -2504,7 +2410,8 @@ static int run_interactive(const char * rom, unsigned stats_interval) {
 /* Applies command line overrides over the emulator.json settings. */
 static bool apply_cli_overrides(char ** opts, int opt_count, char ** skip_opts, int skip_opt_count,
                                 const char * frameskip, const char * stretch_arg,
-                                const char * audio_buffer_arg, const char * residency_arg) {
+                                const char * audio_buffer_arg, const char * residency_arg,
+                                const char * bt_buffer_arg, const char * volume_arg) {
     if (stretch_arg) {
         if (strcmp(stretch_arg, "on") != 0 && strcmp(stretch_arg, "off") != 0) {
             fprintf(stderr, LOG_PREFIX "--audio-stretch needs on or off, got %s\n", stretch_arg);
@@ -2515,6 +2422,18 @@ static bool apply_cli_overrides(char ** opts, int opt_count, char ** skip_opts, 
     if (audio_buffer_arg && !frontend_config_parse_audio_buffer_ms(audio_buffer_arg, &cfg.audio_buffer_ms)) {
         fprintf(stderr, LOG_PREFIX "--audio-buffer-ms needs an integer from 0 to 2000, got %s\n", audio_buffer_arg);
         return false;
+    }
+    if (bt_buffer_arg && !frontend_config_parse_audio_buffer_ms(bt_buffer_arg, &cfg.bt_buffer_ms)) {
+        fprintf(stderr, LOG_PREFIX "--bt-buffer-ms needs an integer from 0 to 2000, got %s\n", bt_buffer_arg);
+        return false;
+    }
+    unsigned volume_step;
+    if (volume_arg) {
+        if (!audio_volume_parse(volume_arg, &volume_step)) {
+            fprintf(stderr, LOG_PREFIX "--volume needs an integer from 0 to %u, got %s\n", audio_volume_step_count(), volume_arg);
+            return false;
+        }
+        audio_volume_step_override(volume_step);
     }
     if (residency_arg && !frontend_config_parse_code_residency(residency_arg, &cfg.code_residency)) {
         fprintf(stderr, LOG_PREFIX "--code-residency needs on or off, got %s\n", residency_arg);
@@ -2547,12 +2466,13 @@ static bool apply_cli_overrides(char ** opts, int opt_count, char ** skip_opts, 
 int frontend_main(int argc, char ** argv) {
     install_signal_handlers();
     if (argc < 2) {
-        fprintf(stderr, LOG_PREFIX "usage: %s ROM [--bench N] [--opt key=value]... [--frameskip off|auto|half] [--audio-stretch on|off] [--audio-buffer-ms N] [--code-residency on|off] "
+        fprintf(stderr, LOG_PREFIX "usage: %s ROM [--bench N] [--opt key=value]... [--frameskip off|auto|half] [--audio-stretch on|off] [--audio-buffer-ms N] [--bt-buffer-ms N] [--volume N] [--code-residency on|off] "
                 "[--stats-interval N] [--skip-opt key=value]... [--budget-ms N]\n", argv[0]);
         return 2;
     }
     const char * rom = argv[1];
     const char * frameskip = NULL, * stretch_arg = NULL, * audio_buffer_arg = NULL, * residency_arg = NULL;
+    const char * bt_buffer_arg = NULL, * volume_arg = NULL;
     char * opts[FRONTEND_MAX_OPTIONS], * skip_opts[FRONTEND_MAX_OPTIONS];
     int opt_count = 0, skip_opt_count = 0;
     long bench = 0;
@@ -2568,6 +2488,10 @@ int frontend_main(int argc, char ** argv) {
             stretch_arg = argv[++i];
         } else if (strcmp(argv[i], "--audio-buffer-ms") == 0 && i + 1 < argc) {
             audio_buffer_arg = argv[++i];
+        } else if (strcmp(argv[i], "--bt-buffer-ms") == 0 && i + 1 < argc) {
+            bt_buffer_arg = argv[++i];
+        } else if (strcmp(argv[i], "--volume") == 0 && i + 1 < argc) {
+            volume_arg = argv[++i];
         } else if (strcmp(argv[i], "--code-residency") == 0 && i + 1 < argc) {
             residency_arg = argv[++i];
         } else if (strcmp(argv[i], "--stats-interval") == 0 && i + 1 < argc) {
@@ -2590,7 +2514,7 @@ int frontend_main(int argc, char ** argv) {
     }
     load_settings(argv[0]);
     if (!apply_cli_overrides(opts, opt_count, skip_opts, skip_opt_count, frameskip, stretch_arg,
-                             audio_buffer_arg, residency_arg)) return 2;
+                             audio_buffer_arg, residency_arg, bt_buffer_arg, volume_arg)) return 2;
 #ifndef HOST_BUILD
     if (cfg.code_residency) {
         extern char etext[];

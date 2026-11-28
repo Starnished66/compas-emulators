@@ -18,6 +18,17 @@ uint32_t audio_policy_period_frames(uint32_t rate, uint32_t duration_ms) {
     return target - lower <= upper - target ? lower : upper;
 }
 
+uint32_t audio_policy_routed_period_frames(uint32_t rate, uint32_t buffer_ms) {
+    if (!buffer_ms) buffer_ms = AUDIO_POLICY_BT_BUFFER_MS_DEFAULT;
+    if (rate < 8000 || rate > 192000) rate = 48000;
+    if (buffer_ms > 10000) buffer_ms = AUDIO_POLICY_BT_BUFFER_MS_DEFAULT;
+    uint64_t denominator = 1000u * AUDIO_POLICY_PERIOD_COUNT;
+    uint64_t frames = ((uint64_t) rate * buffer_ms + denominator / 2) / denominator;
+    if (frames < AUDIO_POLICY_ROUTED_MIN_PERIOD_FRAMES) return AUDIO_POLICY_ROUTED_MIN_PERIOD_FRAMES;
+    if (frames > AUDIO_POLICY_MAX_PERIOD_FRAMES) return AUDIO_POLICY_MAX_PERIOD_FRAMES;
+    return (uint32_t) frames;
+}
+
 uint32_t audio_policy_open_fallback(uint32_t requested, bool first_succeeded) {
     if (first_succeeded || requested == AUDIO_POLICY_SAFE_PERIOD_FRAMES)
         return requested;
